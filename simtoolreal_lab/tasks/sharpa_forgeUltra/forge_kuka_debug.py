@@ -58,6 +58,9 @@ _GRIP_KEYS = (
     ("logs_pinch_perp_align", "pinch_align", "raw"),
     ("logs_ee_tilt_deg", "ee_tilt_deg", "raw"),
     ("logs_nut_bolt_dist", "nut_bolt_dist", "cm"),
+    ("logs_nut_bolt_radial_error", "nut_radial_err", "cm"),
+    ("logs_nut_bolt_axis_error_deg", "nut_axis_err", "raw"),
+    ("logs_bolt_tilt_deg", "bolt_tilt_deg", "raw"),
     ("logs_hand_nut_dist", "hand_nut_dist", "cm"),
 )
 

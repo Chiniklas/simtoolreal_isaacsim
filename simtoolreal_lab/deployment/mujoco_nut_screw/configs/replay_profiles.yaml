@@ -1,0 +1,118 @@
+profiles:
+  simtoolreal_full:
+    adapter: joint_targets
+    rl_games_backend: vendored
+    checkpoint_observation_dim: 140
+    checkpoint_action_dim: 29
+    hand_mode: full
+    sim_hz: 600.0
+    control_hz: 60.0
+    family: M12
+    screw: M12X30
+    nut: M12_nut
+    hand_drift_reset_distance: 0.45
+    hand_min_z: 0.50
+
+  simtoolreal_tripod:
+    adapter: joint_targets
+    rl_games_backend: vendored
+    checkpoint_observation_dim: 107
+    checkpoint_action_dim: 20
+    hand_mode: tripod
+    sim_hz: 600.0
+    control_hz: 60.0
+    family: M12
+    screw: M12X30
+    nut: M12_nut
+    hand_drift_reset_distance: 0.45
+    hand_min_z: 0.50
+
+  simtoolreal_pinch:
+    adapter: joint_targets
+    rl_games_backend: vendored
+    checkpoint_observation_dim: 92
+    checkpoint_action_dim: 16
+    hand_mode: pinch
+    sim_hz: 600.0
+    control_hz: 60.0
+    family: M12
+    screw: M12X30
+    nut: M12_nut
+    hand_drift_reset_distance: 0.45
+    hand_min_z: 0.50
+
+  forge_kuka_pinch_thread:
+    adapter: forge_ee
+    rl_games_backend: installed
+    checkpoint_observation_dim: 27
+    checkpoint_action_dim: 10
+    sim_hz: 120.0
+    control_hz: 15.0
+    family: M16
+    screw: M16X30
+    nut: M16_nut
+    hand_drift_reset_distance: 0.20
+    hand_min_z: 0.02
+    scene:
+      robot_base_pos: [0.0, 0.0, 0.0]
+      screwing_kinematic_constraint: false
+      screwing_thread_length: 0.025
+      screwing_thread_angular_damping: 12.0
+      screwing_thread_static_angular_velocity: 0.04
+      screwing_thread_delta_deadband: 1.0e-4
+      align_fixed_tip_to_reset_grasp: true
+      nut_center_below_fixed_tip: 0.012
+      table_top_below_fixed_tip: 0.085
+      table_center_x_offset: -0.05
+    forge:
+      reset_arm_joint_positions: [1.1275, 1.4940, -1.1257, -1.4155, -0.1920, 0.8343, 2.6320]
+      frozen_hand_joint_positions:
+        palmleft_thumb_CMC_FE: 1.9199
+        palmleft_thumb_CMC_AA: -0.3491
+        palmleft_thumb_MCP_FE: 0.3473
+        palmleft_thumb_MCP_AA: 0.3107
+        palmleft_thumb_IP: 0.2513
+        palmleft_index_MCP_FE: 0.0
+        palmleft_index_MCP_AA: 0.0
+        palmleft_index_PIP: 0.0
+        palmleft_index_DIP: 0.3229
+        palmleft_middle_MCP_FE: 1.4
+        palmleft_middle_PIP: 1.5
+        palmleft_middle_DIP: 1.2
+        palmleft_ring_MCP_FE: 1.4
+        palmleft_ring_PIP: 1.5
+        palmleft_ring_DIP: 1.2
+        palmleft_pinky_CMC: 0.26
+        palmleft_pinky_MCP_FE: 1.4
+        palmleft_pinky_PIP: 1.5
+        palmleft_pinky_DIP: 1.2
+      pinch_joint_names:
+        - palmleft_thumb_CMC_AA
+        - palmleft_thumb_MCP_FE
+        - palmleft_index_MCP_FE
+      pinch_joint_ranges:
+        - [-0.349, 0.349]
+        - [-0.524, 1.396]
+        - [0.0, 1.4]
+      ee_body: link7
+      thumb_body: palmleft_thumb_DP
+      index_body: palmleft_index_DP
+      position_action_bounds: [0.05, 0.05, 0.05]
+      position_action_thresholds: [0.02, 0.02, 0.02]
+      rotation_action_thresholds: [0.097, 0.097, 0.097]
+      ee_base_euler_xyz: [1.95, 0.82, 0.0]
+      initial_roll_action: -0.7
+      ema_factor: 0.0625
+      force_smoothing_factor: 0.25
+      force_threshold: 7.5
+      ik_damping: 0.05
+      ik_gain: 0.8
+      max_arm_target_step: 0.08
+
+  # Same Forge policy and scene, but with the SimToolReal analytical constraint:
+  # nut yaw is integrated into axial travel while x/y and tilt are locked.
+  forge_kuka_pinch_thread_simtoolreal_constraint:
+    extends: forge_kuka_pinch_thread
+    auto_select: false
+    scene:
+      screwing_kinematic_constraint: true

@@ -67,11 +67,6 @@ KUKA_ARM_RESET_JOINTS_NUTTHREAD = [1.1275, 1.4940, -1.1257, -1.4155, -0.1920, 0.
 KUKA_BASE_POS = (0.0, 0.0, 0.0)
 KUKA_BASE_ROT = (1.0, 0.0, 0.0, 0.0)
 
-# Stage-A "pre-pinched" frozen-hand posture (radians, per joint). Thumb is brought
-# across and flexed to oppose the index; index flexes toward the thumb to form a
-# pinch holding the nut; middle/ring/pinky are curled out of the way. Joints not
-# listed default to 0 (open). FIRST-GUESS values from the URDF joint limits —
-# calibrate in-sim so the thumb/index pads actually pinch the 24 mm M16 nut.
 # Closed thumb+index pinch that holds the M16 nut. Values are the user's
 # hand-tuned Isaac-Sim joint pose (read off the joint panel in degrees, converted
 # to radians here). Opposition is via thumb_MCP_AA (its max ~20 deg) — earlier
@@ -282,9 +277,9 @@ class ForgeKukaEnvCfg(DirectRLEnvCfg):
     ft_smoothing_factor: float = 0.25
 
     # Frozen-hand posture override (joint_name -> radians). None => use the robot's
-    # default hand pose (open). Set to a closed-pinch dict (e.g. PINCH_HAND_POSTURE)
-    # for the Stage-A pre-pinched nut-thread variant. The listed joints are held at
-    # these angles via position control; unlisted hand joints stay at default.
+    # default hand pose (open). Set to a closed-pinch dict (e.g. PINCH_HAND_POSTURE).
+    # The listed joints are held at these angles via position control; unlisted
+    # hand joints stay at default.
     frozen_hand_joint_pos: dict | None = None
 
     # Hand actuator stiffness override (None => keep KUKA_SHARPA_CFG reference
@@ -297,9 +292,8 @@ class ForgeKukaEnvCfg(DirectRLEnvCfg):
     # with the bolt. (0,0,0) = use the flange orientation directly.
     grasp_frame_rot_offset_deg: list = [0.0, 0.0, 0.0]
 
-    # If True, the last two actions drive the thumb pinch (CMC_AA + MCP_FE); the
-    # policy must grip the nut, not just move the arm (Stage B). Requires
-    # action_space to include the two extra finger actions.
+    # If True, the last two actions drive the thumb pinch (CMC_AA + MCP_FE).
+    # Requires action_space to include the two extra finger actions.
     action_driven_fingers: bool = False
 
     # run08: also actuate the index MCP_FE (1 extra action) so the policy forms a real
@@ -377,12 +371,6 @@ class ForgeKukaEnvCfg(DirectRLEnvCfg):
     pinch_demo: bool = False
     pinch_demo_ramp_steps: int = 60
 
-    # If True, kinematically lock the held nut to the bolt axis (coaxial), with its
-    # height + yaw driven by the hand each step. "Rigidly attaches" the nut so it
-    # can't fly off and the policy threads it by lowering + rotating the EE
-    # (Stage-A turn training; bypasses the physical 2-finger grasp).
-    rigid_nut_follow: bool = False
-
     # If True, skip the random IK servo at reset and leave the arm at the fixed
     # reset_joints pose (the hand spawns identically every reset, hand-tuned to hold
     # the nut coaxially over the bolt). The nut is still placed between the fingers.
@@ -405,6 +393,15 @@ class ForgeKukaEnvCfg(DirectRLEnvCfg):
     # pinch can't generate that force, so a near-frictionless nut can't be held.
     # Raise it for the pinch variant. None => keep the task's configured friction.
     held_asset_friction_override: float | None = None
+
+    # SimToolReal-style mode: fix the bolt fixture, lock nut lateral/tilt motion,
+    # and convert contact-driven yaw into axial travel according to thread pitch.
+    # False preserves the original Forge asset dynamics and contact behavior.
+    screwing_kinematic_constraint: bool = False
+    screwing_thread_length: float = 0.025
+    screwing_thread_angular_damping: float = 12.0
+    screwing_thread_static_angular_velocity: float = 0.04
+    screwing_thread_delta_deadband: float = 1.0e-4
 
     # run04: per-env early-termination guards. forge resets all envs in sync, so
     # _reset_idx snapshots the non-terminating envs and restores them after the
@@ -484,39 +481,22 @@ class ForgeKukaTaskNutThreadCfg(ForgeKukaEnvCfg):
 
 
 @configclass
-class ForgeKukaPinchNutThreadCfg(ForgeKukaTaskNutThreadCfg):
-    """Stage-A nut-thread: nut pre-pinched in a closed thumb+index grip, others
-    curled away. Same arm-EE threading control as the baseline; the only change
-    is the frozen-hand posture (open -> closed pinch) so the hand statically holds
-    the teleported nut while we validate the threading reward + control. No finger
-    actuation in the action space yet (that is Stage B)."""
+class ForgeKukaPinchThreadCfg(ForgeKukaTaskNutThreadCfg):
+    """Physical pinch-thread training with policy-controlled arm and fingers."""
 
     task = ForgeKukaNutThreadDeterministic()  # no nut/bolt spawn randomization
-    rigid_nut_follow = True  # nut locked to bolt axis, threaded by the EE (Stage-A turn training)
-    # Deterministic IK servo (no randomness now) places the coaxial grasp frame
-    # directly above the bolt -> nut spawns on top of the bolt, in the fingers.
-    fixed_arm_pose_reset = False
-    frozen_hand_joint_pos = PINCH_HAND_POSTURE
-    frozen_hand_stiffness = None   # run04: revert the Kp=100/Kd=10 override -> native SHARPA finger gains (Kp~5-13, Kd~0.04-0.4) so the thumb DOFs are responsive, not over-damped
-    frozen_hand_effort = 20.0      # lift the tiny finger effort ceiling so the pinch can close+clamp
-    grasp_on_reset = True  # open -> place nut -> close onto it (avoids ejection)
-    held_asset_friction_override = 1.0  # a 0.01-friction nut can't be fingertip-pinched
-
-
-@configclass
-class ForgeKukaPinchThreadCfg(ForgeKukaPinchNutThreadCfg):
-    """Stage-B: policy controls the arm EE (6) + thumb pinch (CMC_AA, MCP_FE) and
-    must physically pinch the nut on the bolt and turn it down the thread. Nut is
-    physical on the bolt (constrained by the shaft), not kinematically locked."""
-
     action_space = 10  # 6 EE + success-pred(6) + thumb CMC_AA(7),MCP_FE(8) + index MCP_FE(9)
+    frozen_hand_joint_pos = PINCH_HAND_POSTURE
+    frozen_hand_stiffness = None
+    frozen_hand_effort = 20.0
+    grasp_on_reset = True
+    held_asset_friction_override = 1.0
     # run11: spawn arm directly at the manual pinch config (KUKA_ARM_RESET_JOINTS_NUTTHREAD),
     # NO IK servo -> no hand_init_orn down-facing constraint. The grasp-close hold keeps
     # the manual orientation (close_gripper_in_place gated on free_ee_orientation).
     fixed_arm_pose_reset = True
     action_driven_fingers = True
     action_driven_index = True  # run08: two-finger pinch (thumb + index)
-    rigid_nut_follow = False  # nut is physical on the bolt; the policy must grip to turn it
     free_ee_orientation = True  # unlock EE roll/pitch so the hand can tilt to a side grip
     ee_base_orn_euler = [1.95, 0.82, 0.0]  # run11: neutral = manual pinch tilt (roll 112deg, pitch 47deg), not face-down
     use_contact_sensor = True   # run07: net_forces_w on the elastomer pads (real contact)
@@ -524,10 +504,9 @@ class ForgeKukaPinchThreadCfg(ForgeKukaPinchNutThreadCfg):
 
 
 @configclass
-class ForgeKukaPinchDemoCfg(ForgeKukaPinchNutThreadCfg):
+class ForgeKukaPinchDemoCfg(ForgeKukaPinchThreadCfg):
     """Pinch demo: no bolt threading. Nut at the grasp-plane center, arm held, and
     the fingers ramp closed during the rendered episode so the pinch is visible."""
 
     pinch_demo = True
     fixed_arm_pose_reset = True  # arm stays put; we only watch the fingers
-    rigid_nut_follow = False  # nut is free, so we can see whether the fingers hold it

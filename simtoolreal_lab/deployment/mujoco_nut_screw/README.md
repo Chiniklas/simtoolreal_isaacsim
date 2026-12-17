@@ -46,6 +46,48 @@ python -m simtoolreal_lab.deployment.mujoco_nut_screw.mujoco_env_nut_screw \
   --press-enter-to-execute
 ```
 
+## Config-driven replay profiles
+
+The runner selects a replay profile from checkpoint observation/action metadata.
+It also finds the training run's adjacent `params/agent.yaml`, so a checkpoint is
+normally the only policy argument required.
+
+Profiles live in:
+
+```text
+simtoolreal_lab/deployment/mujoco_nut_screw/configs/replay_profiles.yaml
+```
+
+The built-in profiles cover the SimToolReal full/tripod/pinch joint-action
+policies and the Forge KUKA pinch-thread 27-observation/10-action EE policy.
+
+Forge example:
+
+```bash
+python -m simtoolreal_lab.deployment.mujoco_nut_screw.mujoco_env_nut_screw \
+  --checkpoint-path simtoolreal_lab/tasks/sharpa_forgeUltra/logs/<run>/nn/ForgeKuka.pth
+```
+
+Automatic selection uses `forge_kuka_pinch_thread`, where the nut and bolt are
+fully physical. To replay the same checkpoint with the SimToolReal analytical
+screw constraint used by Isaac training, select the comparison profile explicitly:
+
+```bash
+python -m simtoolreal_lab.deployment.mujoco_nut_screw.mujoco_env_nut_screw \
+  --checkpoint-path simtoolreal_lab/tasks/sharpa_forgeUltra/logs/<run>/nn/ForgeKuka.pth \
+  --replay-profile forge_kuka_pinch_thread_simtoolreal_constraint
+```
+
+The kinematic profile locks nut lateral motion and tilt, and couples nut yaw to
+axial thread travel. Startup logs report either `thread_constraint=physical` or
+`thread_constraint=kinematic`.
+
+Use `--replay-profile <name>` to override automatic selection, or
+`--replay-config-path <path>` to supply profiles for another policy contract.
+Profiles may use `extends: <profile>` to inherit settings and override only the
+fields that differ. Set `auto_select: false` on comparison variants that share
+checkpoint dimensions with their parent.
+
 Hand modes:
 
 - `--hand-mode full` keeps the original 29-action / 140-observation full-hand contract. This is the default.

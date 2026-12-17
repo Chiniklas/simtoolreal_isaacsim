@@ -9,8 +9,20 @@ import os
 import random
 import sys
 import time
+from pathlib import Path
 
 from isaaclab.app import AppLauncher
+import yaml
+
+
+def _parse_constraint_mode(value: str) -> str:
+    # Compatibility alias from the earlier ambiguous mode name.
+    if value == "physical":
+        return "forge"
+    if value in {"forge", "simtoolreal"}:
+        return value
+    raise argparse.ArgumentTypeError("constraint mode must be 'forge' or 'simtoolreal'")
+
 
 parser = argparse.ArgumentParser(description="Play a vanilla RL-Games Forge checkpoint.")
 parser.add_argument("--video", action="store_true", default=False, help="Record a replay video.")
@@ -24,6 +36,20 @@ parser.add_argument(
 parser.add_argument("--checkpoint", type=str, required=True, help="Checkpoint path.")
 parser.add_argument("--seed", type=int, default=None, help="Environment seed.")
 parser.add_argument("--real-time", action="store_true", default=False, help="Throttle replay to simulation time.")
+parser.add_argument(
+    "--constraint-mode",
+    type=_parse_constraint_mode,
+    choices=("forge", "simtoolreal"),
+    default=None,
+    help="Nut-screw model: exact Forge behavior or the SimToolReal analytical constraint.",
+)
+parser.add_argument(
+    "--screwing-kinematic-constraint",
+    "--screwing_kinematic_constraint",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help=argparse.SUPPRESS,
+)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 if args_cli.video:
@@ -64,12 +90,41 @@ def _wrap_env(env, rl_device, clip_obs, clip_actions, obs_groups, concate_obs_gr
     return RlGamesVecEnvWrapper(env, rl_device, clip_obs, clip_actions)
 
 
+def _saved_screw_constraint(checkpoint_path: str) -> bool | None:
+    env_path = Path(checkpoint_path).resolve().parent.parent / "params" / "env.yaml"
+    if not env_path.is_file():
+        return None
+    with env_path.open() as stream:
+        saved_env = yaml.safe_load(stream)
+    if not isinstance(saved_env, dict) or "screwing_kinematic_constraint" not in saved_env:
+        return None
+    return bool(saved_env["screwing_kinematic_constraint"])
+
+
+def _constraint_override(checkpoint_path: str) -> bool | None:
+    if args_cli.constraint_mode is not None and args_cli.screwing_kinematic_constraint is not None:
+        raise ValueError("Use either --constraint-mode or the legacy screw-constraint flag, not both.")
+    if args_cli.constraint_mode is not None:
+        return args_cli.constraint_mode == "simtoolreal"
+    if args_cli.screwing_kinematic_constraint is not None:
+        return args_cli.screwing_kinematic_constraint
+    return _saved_screw_constraint(checkpoint_path)
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: dict):
     """Replay a Forge policy using upstream RL-Games."""
 
+    resume_path = retrieve_file_path(args_cli.checkpoint)
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
+    constraint_override = _constraint_override(resume_path)
+    if constraint_override is not None:
+        if getattr(env_cfg, "task_name", None) != "nut_thread":
+            raise ValueError(f"Task '{args_cli.task}' does not support a screw constraint.")
+        env_cfg.screwing_kinematic_constraint = constraint_override
+        mode = "simtoolreal" if constraint_override else "forge"
+        print(f"[INFO] Nut-screw constraint mode: {mode}")
     if args_cli.disable_fabric:
         env_cfg.sim.use_fabric = False
     if args_cli.seed == -1:
@@ -77,7 +132,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
     agent_cfg["params"]["seed"] = args_cli.seed if args_cli.seed is not None else agent_cfg["params"]["seed"]
     env_cfg.seed = agent_cfg["params"]["seed"]
 
-    resume_path = retrieve_file_path(args_cli.checkpoint)
     log_dir = os.path.dirname(os.path.dirname(resume_path))
     env_cfg.log_dir = log_dir
     if args_cli.device is not None:

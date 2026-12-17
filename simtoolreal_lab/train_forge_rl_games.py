@@ -7,6 +7,7 @@ import inspect
 import logging
 import math
 import os
+import pathlib
 import random
 import re
 import sys
@@ -14,6 +15,16 @@ import time
 from datetime import datetime
 
 from isaaclab.app import AppLauncher
+
+
+def _parse_constraint_mode(value: str) -> str:
+    # Compatibility alias from the earlier ambiguous mode name.
+    if value == "physical":
+        return "forge"
+    if value in {"forge", "simtoolreal"}:
+        return value
+    raise argparse.ArgumentTypeError("constraint mode must be 'forge' or 'simtoolreal'")
+
 
 parser = argparse.ArgumentParser(description="Train a Forge task with vanilla RL-Games PPO.")
 parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
@@ -31,6 +42,20 @@ parser.add_argument("--sigma", type=str, default=None, help="Initial policy stan
 parser.add_argument("--max_iterations", type=int, default=None, help="Maximum RL-Games epochs.")
 parser.add_argument("--run_name", type=str, default=None, help="Experiment label included in the run directory.")
 parser.add_argument(
+    "--constraint-mode",
+    type=_parse_constraint_mode,
+    choices=("forge", "simtoolreal"),
+    default=None,
+    help="Nut-screw model: exact Forge behavior or the SimToolReal analytical constraint.",
+)
+parser.add_argument(
+    "--screwing-kinematic-constraint",
+    "--screwing_kinematic_constraint",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help=argparse.SUPPRESS,
+)
+parser.add_argument(
     "--debug_rewards",
     action="store_true",
     default=False,
@@ -40,6 +65,9 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 if args_cli.video:
     args_cli.enable_cameras = True
+TASK_OUTPUT_ROOT = pathlib.Path(__file__).resolve().parent / "tasks" / "sharpa_forgeUltra"
+if not any(arg.startswith("hydra.run.dir=") for arg in hydra_args):
+    hydra_args.append(f"hydra.run.dir={TASK_OUTPUT_ROOT / 'outputs'}/${{now:%Y-%m-%d}}/${{now:%H-%M-%S}}")
 sys.argv = [sys.argv[0]] + hydra_args
 
 app_launcher = AppLauncher(args_cli)
@@ -124,12 +152,27 @@ def _run_directory(task_name: str, run_name: str | None) -> str:
     return f"{family}-{task_short}-{label}-{timestamp}"
 
 
+def _constraint_override() -> bool | None:
+    if args_cli.constraint_mode is not None and args_cli.screwing_kinematic_constraint is not None:
+        raise ValueError("Use either --constraint-mode or the legacy screw-constraint flag, not both.")
+    if args_cli.constraint_mode is not None:
+        return args_cli.constraint_mode == "simtoolreal"
+    return args_cli.screwing_kinematic_constraint
+
+
 @hydra_task_config(args_cli.task, args_cli.agent)
 def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: dict):
     """Train a Forge policy using the installed upstream RL-Games package."""
 
     env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
     env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
+    constraint_override = _constraint_override()
+    if constraint_override is not None:
+        if getattr(env_cfg, "task_name", None) != "nut_thread":
+            raise ValueError(f"Task '{args_cli.task}' does not support a screw constraint.")
+        env_cfg.screwing_kinematic_constraint = constraint_override
+        mode = "simtoolreal" if constraint_override else "forge"
+        print(f"[INFO] Nut-screw constraint mode: {mode}")
     if args_cli.distributed and args_cli.device is not None and "cpu" in args_cli.device:
         raise ValueError("Distributed training requires a CUDA device.")
 
@@ -158,8 +201,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agen
         env_cfg.sim.device = f"cuda:{app_launcher.local_rank}"
 
     env_cfg.seed = agent_cfg["params"]["seed"]
-    config_name = agent_cfg["params"]["config"]["name"]
-    log_root_path = os.path.abspath(os.path.join("logs", "rl_games", config_name))
+    log_root_path = str((TASK_OUTPUT_ROOT / "logs").resolve())
     log_dir = _run_directory(args_cli.task, args_cli.run_name)
     agent_cfg["params"]["config"]["train_dir"] = log_root_path
     agent_cfg["params"]["config"]["full_experiment_name"] = log_dir

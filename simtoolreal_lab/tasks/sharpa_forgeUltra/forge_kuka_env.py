@@ -48,7 +48,7 @@ INDEX_PAD_BODY = "left_index_elastomer"
 # Fallback body for the force/torque sensor (SHARPA has no "force_sensor" body).
 ARM_FLANGE_BODY = "iiwa14_link_ee"
 
-# Action-driven pinch joints (Stage B): the policy commands the thumb's opposition
+# Action-driven pinch joints: the policy commands the thumb's opposition
 # (CMC_AA) and flexion (MCP_FE) to pinch the nut against the (fixed) index finger.
 # Action in [-1, 1] maps linearly into these joint ranges (radians).
 THUMB_PINCH_JOINTS = ("left_thumb_CMC_AA", "left_thumb_MCP_FE")
@@ -68,6 +68,18 @@ class ForgeKukaEnv(DirectRLEnv):
         cfg.state_space = sum([STATE_DIM_CFG[state] for state in cfg.state_order])
         cfg.observation_space += cfg.action_space
         cfg.state_space += cfg.action_space
+        if getattr(cfg, "screwing_kinematic_constraint", False):
+            if cfg.task_name != "nut_thread":
+                raise ValueError("The analytical screw constraint is only valid for the nut_thread task.")
+            # SimToolReal uses a kinematic screw fixture. Forge represents this asset
+            # as an articulation, so fixing its root is the equivalent operation.
+            if cfg.task.fixed_asset.spawn.articulation_props is None:
+                cfg.task.fixed_asset.spawn.articulation_props = sim_utils.ArticulationRootPropertiesCfg(
+                    fix_root_link=True
+                )
+            else:
+                cfg.task.fixed_asset.spawn.articulation_props.fix_root_link = True
+            cfg.task.fixed_asset.spawn.rigid_props.disable_gravity = True
         self.cfg_task = cfg.task
 
         super().__init__(cfg, render_mode, **kwargs)
@@ -75,6 +87,13 @@ class ForgeKukaEnv(DirectRLEnv):
         forge_kuka_utils.set_body_inertias(self._robot, self.scene.num_envs)
         self._init_tensors()
         self._set_default_dynamics_parameters()
+        self._sim_render_without_constraint_projection = None
+        if getattr(cfg, "screwing_kinematic_constraint", False):
+            # DirectRLEnv renders after sim.step() but before scene.update(). Project
+            # pose immediately before rendering so a contact impulse cannot expose a
+            # one-substep roll/pitch perturbation in the viewport.
+            self._sim_render_without_constraint_projection = self.sim.render
+            self.sim.render = self._render_with_screwing_constraint
 
         # --- Forge additions ---
         # Success prediction.
@@ -161,7 +180,7 @@ class ForgeKukaEnv(DirectRLEnv):
         self.thumb_pad_idx = self._robot.body_names.index(THUMB_PAD_BODY)
         self.index_pad_idx = self._robot.body_names.index(INDEX_PAD_BODY)
         self.flange_body_idx = self._robot.body_names.index(ARM_FLANGE_BODY)
-        # Action-driven pinch joint indices (Stage B). Resolved from joint names.
+        # Action-driven pinch joint indices. Resolved from joint names.
         # run08: thumb (2 DOF) and, if action_driven_index, the index MCP_FE (1 DOF).
         pinch_joint_names = list(THUMB_PINCH_JOINTS)
         self.pinch_ranges = list(THUMB_PINCH_RANGES)
@@ -178,6 +197,12 @@ class ForgeKukaEnv(DirectRLEnv):
         self._demo_hold_quat = None
         # run03: consecutive-steps-in-contact counter (for the sustained-grip bonus).
         self.contact_steps = torch.zeros(self.num_envs, device=self.device)
+        self.nut_thread_angle = torch.zeros(self.num_envs, device=self.device)
+        self.last_thread_angle_step = -torch.ones(self.num_envs, dtype=torch.long, device=self.device)
+        self.thread_constraint_fixed_pos = torch.zeros((self.num_envs, 3), device=self.device)
+        self.thread_constraint_fixed_quat = torch.zeros((self.num_envs, 4), device=self.device)
+        self.thread_constraint_anchor_z = torch.zeros(self.num_envs, device=self.device)
+        self.thread_constraint_initialized = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         # run07: LIVE proper-grip state (recomputed each step in _get_rewards) —
         # True when the thumb is pressing the nut AND the grip is perpendicular.
         # Gates the nut-position reward (kp_* + curr_engaged); NOT latched, so the
@@ -325,6 +350,8 @@ class ForgeKukaEnv(DirectRLEnv):
 
     def _compute_intermediate_values(self, dt):
         """Get values computed from raw tensors. This includes adding noise."""
+        self._apply_screwing_kinematic_constraint()
+
         self.fixed_pos = self._fixed_asset.data.root_pos_w - self.scene.env_origins
         self.fixed_quat = self._fixed_asset.data.root_quat_w
 
@@ -478,6 +505,109 @@ class ForgeKukaEnv(DirectRLEnv):
         force_noise *= self.cfg.obs_rand.ft_force
         self.noisy_force = self.force_sensor_smooth[:, 0:3] + force_noise
 
+    def _max_nut_thread_angle(self) -> float:
+        pitch = float(self.cfg_task.fixed_asset_cfg.thread_pitch)
+        thread_length = float(self.cfg.screwing_thread_length)
+        if pitch <= 0.0 or thread_length <= 0.0:
+            return 0.0
+        return thread_length * (2.0 * np.pi) / pitch
+
+    def _write_screwing_constraint_pose(self, thread_angle: torch.Tensor) -> None:
+        active = self.thread_constraint_initialized
+        if not torch.any(active):
+            return
+
+        world_z = torch.zeros((self.num_envs, 3), device=self.device)
+        world_z[:, 2] = 1.0
+        pitch = float(self.cfg_task.fixed_asset_cfg.thread_pitch)
+        slide = -(pitch / (2.0 * np.pi)) * thread_angle
+
+        pose = self._held_asset.data.root_state_w[:, :7].clone()
+        constrained_pos = self.thread_constraint_fixed_pos.clone()
+        constrained_pos[:, 2] += self.thread_constraint_anchor_z + slide
+        constrained_quat = torch_utils.quat_from_angle_axis(thread_angle, world_z)
+        pose[active, 0:3] = constrained_pos[active]
+        pose[active, 3:7] = constrained_quat[active]
+        self._held_asset.write_root_pose_to_sim(pose)
+
+    def _render_with_screwing_constraint(self, *args, **kwargs):
+        # Pose-only projection preserves the contact-generated yaw velocity that
+        # the next scene.update() reads and integrates into nut_thread_angle.
+        self._write_screwing_constraint_pose(self.nut_thread_angle)
+        return self._sim_render_without_constraint_projection(*args, **kwargs)
+
+    def _apply_screwing_kinematic_constraint(self, integrate_thread_angle: bool = True) -> None:
+        """Apply the legacy SimToolReal world-Z analytical screw projection."""
+        if not getattr(self.cfg, "screwing_kinematic_constraint", False):
+            return
+
+        active = self.thread_constraint_initialized
+        if not torch.any(active):
+            return
+
+        fixed_pos = self.thread_constraint_fixed_pos
+        fixed_quat = self.thread_constraint_fixed_quat
+
+        # Keep the screw fixture at its reset pose. The spawn config also fixes its
+        # articulation root; these writes make the invariant explicit in tensor state.
+        fixed_pose = self._fixed_asset.data.root_state_w[:, :7].clone()
+        fixed_pose[active, 0:3] = fixed_pos[active]
+        fixed_pose[active, 3:7] = fixed_quat[active]
+        self._fixed_asset.write_root_pose_to_sim(fixed_pose)
+        fixed_velocity = self._fixed_asset.data.root_state_w[:, 7:13].clone()
+        fixed_velocity[active] = 0.0
+        self._fixed_asset.write_root_velocity_to_sim(fixed_velocity)
+
+        pitch = float(self.cfg_task.fixed_asset_cfg.thread_pitch)
+        velocity = self._held_asset.data.root_state_w[:, 7:13].clone()
+        angular_velocity = velocity[:, 5]
+
+        angular_damping = float(self.cfg.screwing_thread_angular_damping)
+        if angular_damping > 0.0:
+            angular_velocity *= np.exp(-angular_damping * self.step_dt)
+
+        static_angular_velocity = float(self.cfg.screwing_thread_static_angular_velocity)
+        if static_angular_velocity > 0.0:
+            angular_velocity = torch.where(
+                angular_velocity.abs() < static_angular_velocity,
+                torch.zeros_like(angular_velocity),
+                angular_velocity,
+            )
+
+        max_angle = self._max_nut_thread_angle()
+        thread_angle = self.nut_thread_angle.clone()
+        if integrate_thread_angle:
+            needs_integration = active & (self.last_thread_angle_step != int(self.common_step_counter))
+            delta_yaw = angular_velocity * self.step_dt
+            delta_deadband = float(self.cfg.screwing_thread_delta_deadband)
+            if delta_deadband > 0.0:
+                delta_yaw = torch.where(delta_yaw.abs() < delta_deadband, torch.zeros_like(delta_yaw), delta_yaw)
+            proposed_angle = torch.clamp(self.nut_thread_angle + delta_yaw, 0.0, max_angle)
+            thread_angle = torch.where(needs_integration, proposed_angle, thread_angle)
+            self.last_thread_angle_step = torch.where(
+                needs_integration,
+                torch.full_like(self.last_thread_angle_step, int(self.common_step_counter)),
+                self.last_thread_angle_step,
+            )
+
+        self._write_screwing_constraint_pose(thread_angle)
+
+        at_thread_top = (thread_angle <= 1.0e-6) & (angular_velocity < 0.0)
+        at_thread_end = (thread_angle >= max_angle - 1.0e-6) & (angular_velocity > 0.0)
+        angular_velocity = torch.where(
+            active & (at_thread_top | at_thread_end),
+            torch.zeros_like(angular_velocity),
+            angular_velocity,
+        )
+        axial_velocity = -(pitch / (2.0 * np.pi)) * angular_velocity
+        velocity[active, 0:2] = 0.0
+        velocity[active, 2] = axial_velocity[active]
+        velocity[active, 3:5] = 0.0
+        velocity[active, 5] = angular_velocity[active]
+        self._held_asset.write_root_velocity_to_sim(velocity)
+
+        self.nut_thread_angle.copy_(thread_angle)
+
     def _get_factory_obs_state_dict(self):
         """Populate dictionaries for the policy and critic."""
         noisy_fixed_pos = self.fixed_pos_obs_frame + self.init_fixed_pos_obs_noise
@@ -554,6 +684,7 @@ class ForgeKukaEnv(DirectRLEnv):
 
     def _pre_physics_step(self, action):
         """Apply policy actions with smoothing."""
+        self._apply_screwing_kinematic_constraint(integrate_thread_angle=False)
         env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(env_ids) > 0:
             self._reset_buffers(env_ids)
@@ -711,19 +842,6 @@ class ForgeKukaEnv(DirectRLEnv):
             ctrl_target_gripper_dof_pos=0.0,
         )
 
-        # Rigid-attach (Stage A): kinematically lock the nut to the bolt axis,
-        # coaxial, with height + yaw driven by the hand. Turning/lowering the EE
-        # threads it. Sidesteps the physical 2-finger grasp; the nut cannot fly off.
-        if getattr(self.cfg, "rigid_nut_follow", False):
-            yaw = torch_utils.get_euler_xyz(self.fingertip_midpoint_quat)[2]
-            z0 = torch.zeros_like(yaw)
-            nut_quat = torch_utils.quat_from_euler_xyz(z0, z0, yaw)
-            nut_pos = torch.stack(
-                [self.fixed_pos[:, 0], self.fixed_pos[:, 1], self.fingertip_midpoint_pos[:, 2]], dim=-1
-            ) + self.scene.env_origins
-            self._held_asset.write_root_pose_to_sim(torch.cat([nut_pos, nut_quat], dim=-1))
-            self._held_asset.write_root_velocity_to_sim(torch.zeros((self.num_envs, 6), device=self.device))
-
     def generate_ctrl_signals(
         self, ctrl_target_fingertip_midpoint_pos, ctrl_target_fingertip_midpoint_quat, ctrl_target_gripper_dof_pos
     ):
@@ -754,7 +872,7 @@ class ForgeKukaEnv(DirectRLEnv):
         # Hold the SHARPA hand at the frozen posture via PhysX's PD controller.
         self.ctrl_target_joint_pos[:, self.hand_joint_ids] = self.frozen_hand_joint_pos
 
-        # Stage B: the policy drives the pinch joints — the thumb (CMC_AA + MCP_FE) and
+        # The policy drives the pinch joints: the thumb (CMC_AA + MCP_FE) and
         # (run08, if action_driven_index) the index MCP_FE for a two-finger pinch.
         # These are the LAST len(pinch_joint_ids) actions; other hand joints stay frozen.
         if getattr(self.cfg, "action_driven_fingers", False):
@@ -1006,7 +1124,7 @@ class ForgeKukaEnv(DirectRLEnv):
         for rew_name, rew in rew_dict.items():
             rew_buf += rew_dict[rew_name] * rew_scales[rew_name]
 
-        # Stage-B grip reward: forge has NO term for holding the asset (its grasp is
+        # Grip reward: forge has NO term for holding the asset (its grasp is
         # hardcoded), so without this the policy never learns to pinch. Reward the
         # thumb+index fingertips being close to the nut, with a bonus when BOTH are
         # within contact distance (a held pinch). Geometry-based contact proxy.
@@ -1114,6 +1232,28 @@ class ForgeKukaEnv(DirectRLEnv):
         self._log_forge_metrics(rew_dict, rew_scales, policy_success_pred)
         self.extras["logs_rew_total"] = rew_buf.mean()
         self.extras["logs_ep_len"] = self.episode_length_buf.float().mean()
+        if self.cfg.task_name == "nut_thread":
+            local_z = torch.zeros((self.num_envs, 3), device=self.device)
+            local_z[:, 2] = 1.0
+            bolt_axis = torch_utils.quat_rotate(self._fixed_asset.data.root_quat_w, local_z)
+            nut_axis = torch_utils.quat_rotate(self._held_asset.data.root_quat_w, local_z)
+            held_pos_local = torch_utils.quat_rotate_inverse(
+                self._fixed_asset.data.root_quat_w,
+                self._held_asset.data.root_pos_w - self._fixed_asset.data.root_pos_w,
+            )
+            axis_dot = (bolt_axis * nut_axis).sum(dim=-1).abs().clamp(max=1.0)
+            self.extras["logs_nut_bolt_radial_error"] = torch.linalg.vector_norm(
+                held_pos_local[:, 0:2], dim=-1
+            ).mean()
+            self.extras["logs_nut_bolt_axis_error_deg"] = torch.rad2deg(torch.arccos(axis_dot)).mean()
+            self.extras["logs_bolt_tilt_deg"] = torch.rad2deg(
+                torch.arccos(bolt_axis[:, 2].abs().clamp(max=1.0))
+            ).mean()
+            if getattr(self.cfg, "screwing_kinematic_constraint", False):
+                self.extras["logs_nut_thread_angle"] = self.nut_thread_angle.mean()
+                max_angle = self._max_nut_thread_angle()
+                if max_angle > 0.0:
+                    self.extras["logs_nut_thread_progress"] = (self.nut_thread_angle / max_angle).mean()
         return rew_buf
 
     # Per-env state that the reset servo rewrites full-width (or that needs episode
@@ -1126,6 +1266,10 @@ class ForgeKukaEnv(DirectRLEnv):
         "prev_joint_pos", "prev_fingertip_pos", "prev_fingertip_quat",
         "ee_angvel_fd", "ee_linvel_fd", "contact_steps", "proper_grip",
         "init_fixed_pos_obs_noise", "fixed_pos_obs_frame",
+        "nut_thread_angle", "last_thread_angle_step",
+        "thread_constraint_fixed_pos", "thread_constraint_fixed_quat",
+        "thread_constraint_anchor_z",
+        "thread_constraint_initialized",
     )
 
     def _reset_idx(self, env_ids):
@@ -1143,6 +1287,10 @@ class ForgeKukaEnv(DirectRLEnv):
         # run07: clear the live proper-grip state for the resetting envs.
         if hasattr(self, "proper_grip"):
             self.proper_grip[env_ids] = False
+        if hasattr(self, "thread_constraint_initialized"):
+            self.thread_constraint_initialized[env_ids] = False
+            self.nut_thread_angle[env_ids] = 0.0
+            self.last_thread_angle_step[env_ids] = -1
         # Open the hand before placing the nut (closed again during the grasp loop).
         if getattr(self.cfg, "grasp_on_reset", False):
             self.frozen_hand_joint_pos = self.open_hand_joint_pos.clone()
@@ -1696,6 +1844,17 @@ class ForgeKukaEnv(DirectRLEnv):
         # Set initial gains for the episode.
         self.task_prop_gains = self.default_gains
         self.task_deriv_gains = forge_kuka_utils.get_deriv_gains(self.default_gains)
+
+        if getattr(self.cfg, "screwing_kinematic_constraint", False):
+            fixed_pos = self._fixed_asset.data.root_pos_w[env_ids]
+            fixed_quat = self._fixed_asset.data.root_quat_w[env_ids]
+            held_pos = self._held_asset.data.root_pos_w[env_ids]
+
+            self.thread_constraint_fixed_pos[env_ids] = fixed_pos
+            self.thread_constraint_fixed_quat[env_ids] = fixed_quat
+            self.thread_constraint_anchor_z[env_ids] = held_pos[:, 2] - fixed_pos[:, 2]
+            self.thread_constraint_initialized[env_ids] = True
+            self._apply_screwing_kinematic_constraint(integrate_thread_angle=False)
 
         physics_sim_view.set_gravity(carb.Float3(*self.cfg.sim.gravity))
 

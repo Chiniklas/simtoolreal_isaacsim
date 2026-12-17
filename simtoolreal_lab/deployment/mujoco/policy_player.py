@@ -15,19 +15,60 @@ from omegaconf import OmegaConf
 
 
 VENDORED_RL_GAMES = pathlib.Path(__file__).resolve().parents[2] / "rl_games"
-if VENDORED_RL_GAMES.is_dir():
-    sys.path.insert(0, str(VENDORED_RL_GAMES))
+
+
+def _checkpoint_state(checkpoint_path: str | pathlib.Path) -> dict:
+    checkpoint = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
+    if 0 in checkpoint:
+        checkpoint = checkpoint[0]
+    return checkpoint
+
+
+def _activate_rl_games_backend(backend: str) -> None:
+    vendored_path = str(VENDORED_RL_GAMES)
+    sys.path[:] = [entry for entry in sys.path if entry != vendored_path]
+    if backend == "vendored":
+        if not VENDORED_RL_GAMES.is_dir():
+            raise FileNotFoundError(f"Vendored RL-Games package not found: {VENDORED_RL_GAMES}")
+        sys.path.insert(0, vendored_path)
+    elif backend != "installed":
+        raise ValueError(f"Unknown RL-Games backend: {backend}")
+
+    loaded_rl_games = sys.modules.get("rl_games")
+    if loaded_rl_games is not None:
+        loaded_path = pathlib.Path(loaded_rl_games.__file__).resolve()
+        using_vendored = VENDORED_RL_GAMES.resolve() in loaded_path.parents
+        if using_vendored != (backend == "vendored"):
+            raise RuntimeError(
+                f"RL-Games was already imported from {loaded_path}; cannot switch to {backend} "
+                "inside the same process."
+            )
+
+
+def checkpoint_policy_dimensions(checkpoint_path: str | pathlib.Path) -> tuple[int, int]:
+    """Return the normalized observation width and action width stored in a checkpoint."""
+    checkpoint = _checkpoint_state(checkpoint_path)
+    model_state = checkpoint.get("model", {})
+
+    running_mean = model_state.get("running_mean_std.running_mean")
+    if running_mean is None:
+        raise KeyError(f"Checkpoint has no input normalizer metadata: {checkpoint_path}")
+
+    action_bias = next(
+        (value for name, value in model_state.items() if name.endswith("mu.bias")),
+        None,
+    )
+    if action_bias is None:
+        raise KeyError(f"Checkpoint has no policy action head metadata: {checkpoint_path}")
+
+    return int(running_mean.numel()), int(action_bias.numel())
 
 
 def _checkpoint_coef_id_count(checkpoint_path: Optional[str | pathlib.Path]) -> int | None:
     if checkpoint_path is None:
         return None
 
-    from rl_games.algos_torch import torch_ext
-
-    checkpoint = torch_ext.load_checkpoint(str(checkpoint_path))
-    if 0 in checkpoint:
-        checkpoint = checkpoint[0]
+    checkpoint = _checkpoint_state(checkpoint_path)
     model_state = checkpoint.get("model", {})
     for name in ("a2c_network.extra_params", "a2c_network.sigma"):
         weight = model_state.get(name)
@@ -46,6 +87,26 @@ def _checkpoint_agent_config_path(checkpoint_path: Optional[str | pathlib.Path])
         if agent_config_path.is_file():
             return agent_config_path
     return None
+
+
+def resolve_agent_config_path(
+    checkpoint_path: str | pathlib.Path,
+    config_path: Optional[str | pathlib.Path] = None,
+) -> pathlib.Path:
+    """Resolve an explicit config or the agent config stored beside a training run."""
+    if config_path is not None:
+        path = pathlib.Path(config_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"Policy config not found: {path}")
+        return path
+
+    checkpoint_config = _checkpoint_agent_config_path(checkpoint_path)
+    if checkpoint_config is None:
+        raise FileNotFoundError(
+            f"Could not find params/agent.yaml above checkpoint: {checkpoint_path}. "
+            "Pass --config-path explicitly."
+        )
+    return checkpoint_config
 
 
 def _register_omegaconf_resolvers() -> None:
@@ -111,19 +172,26 @@ class RlPlayer:
         checkpoint_path: Optional[str | pathlib.Path],
         device: str,
         num_envs: int = 1,
+        rl_games_backend: str = "vendored",
     ) -> None:
-        from rl_games.torch_runner import Runner
-
         self.num_observations = num_observations
         self.num_actions = num_actions
         self.device = device
         self.num_envs = num_envs
+        self.model_observation_width = (
+            checkpoint_policy_dimensions(checkpoint_path)[0]
+            if checkpoint_path is not None
+            else num_observations
+        )
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(num_observations,), dtype=np.float32
         )
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(num_actions,), dtype=np.float32)
         self.restored_env_state = None
         self.cfg = read_cfg(config_path=config_path, device=device, checkpoint_path=checkpoint_path)
+        _activate_rl_games_backend(rl_games_backend)
+
+        from rl_games.torch_runner import Runner
 
         from rl_games.common import env_configurations
 
@@ -161,8 +229,13 @@ class RlPlayer:
             if token.shape[0] != batch_size:
                 token = token[:1].repeat(batch_size, 1)
             obs = torch.cat([obs, token.to(obs.device)], dim=1)
-        else:
+        elif self.model_observation_width == self.num_observations + 1:
             obs = torch.cat([obs, 50.0 + torch.zeros((batch_size, 1), device=obs.device)], dim=1)
+        elif self.model_observation_width != self.num_observations:
+            raise ValueError(
+                f"Checkpoint expects {self.model_observation_width} normalized inputs, "
+                f"but the replay adapter produced {self.num_observations}."
+            )
 
         action = self.player.get_action(obs=obs, is_deterministic=deterministic_actions)
         return action.reshape(batch_size, self.num_actions)

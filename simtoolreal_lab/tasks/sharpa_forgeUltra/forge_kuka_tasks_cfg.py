@@ -486,14 +486,12 @@ class ForgeKukaNutThread(NutThread, ForgeTask):
 
 @configclass
 class ForgeKukaNutThreadDeterministic(ForgeKukaNutThread):
-    """Stage-A grip/threading variant with all nut+bolt spawn randomization OFF.
+    """Nut-thread task with all nut and bolt spawn randomization disabled.
 
     The bolt sits at a fixed pose, the hand servos to a single fixed pose just
     above the bolt tip, and the nut is placed between the fingertips right above
     the bolt - identically every reset. This removes the per-reset pose jitter
-    that made the closing fingers knock the (gravity-free) nut around, so we can
-    first get a clean, repeatable in-hand hold and train the turn-onto-thread
-    motion. Re-introduce randomization later for robustness.
+    that can make the closing fingers knock the nut around.
     """
 
     # Bolt: no position noise; keep the configured base yaw (120 deg) but zero the

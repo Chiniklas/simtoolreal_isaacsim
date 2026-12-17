@@ -53,10 +53,50 @@ PYTHONPATH=. conda run -n simtoolreal python \
   --run_name run11-repro
 ```
 
+The Forge task now exposes two explicit simulation modes:
+
+```text
+--constraint-mode forge
+--constraint-mode simtoolreal
+```
+
+The canonical behavior comparison and current training/replay commands are in:
+
+```text
+simtoolreal_lab/tasks/sharpa_forgeUltra/README.md
+```
+
+To train the same policy contract with the SimToolReal analytical screw
+constraint:
+
+```bash
+PYTHONPATH=. conda run -n simtoolreal python \
+  simtoolreal_lab/train_forge_rl_games.py \
+  --task Isaac-Forge-NutThread-KukaPinchThread-v0 \
+  --constraint-mode simtoolreal \
+  --num_envs 128 \
+  --seed 0 \
+  --device cuda:0 \
+  --headless \
+  --debug_rewards \
+  --run_name simtoolreal-constraint
+```
+
+This constraint is driven by nut contact torque. Matching the legacy task, it
+locks nut world-XY motion, forces roll/pitch to zero, and converts world-Z nut
+yaw into axial travel using the M16 thread pitch. It does not make the nut
+follow the hand.
+
 Logs and checkpoints are written under:
 
 ```text
-logs/rl_games/ForgeKuka/KukaForge-nutthread-run11-repro-<timestamp>/
+simtoolreal_lab/tasks/sharpa_forgeUltra/logs/KukaForge-nutthread-run11-repro-<timestamp>/
+```
+
+Hydra configuration and launcher output are written under:
+
+```text
+simtoolreal_lab/tasks/sharpa_forgeUltra/outputs/<date>/<time>/
 ```
 
 Replay a checkpoint with:
@@ -65,9 +105,14 @@ Replay a checkpoint with:
 PYTHONPATH=. conda run -n simtoolreal python \
   simtoolreal_lab/play_forge_rl_games.py \
   --task Isaac-Forge-NutThread-KukaPinchThread-v0 \
-  --checkpoint logs/rl_games/ForgeKuka/<run>/nn/ForgeKuka.pth \
+  --checkpoint simtoolreal_lab/tasks/sharpa_forgeUltra/logs/<run>/nn/ForgeKuka.pth \
   --device cuda:0
 ```
+
+For an A/B replay, pass either `--constraint-mode forge` or
+`--constraint-mode simtoolreal`. An explicit mode overrides the saved value in
+the run's `params/env.yaml`; with no mode argument, replay uses the saved value
+when available.
 
 The reference ran Isaac Lab `v2.3.2` with Isaac Sim `5.1.0`. The `simtoolreal`
 environment currently uses Isaac Lab `v2.2.1` with Isaac Sim `5.0.0`, so the

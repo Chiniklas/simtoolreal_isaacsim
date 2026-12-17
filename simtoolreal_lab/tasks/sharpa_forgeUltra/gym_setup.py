@@ -29,11 +29,6 @@ _register(
     "rl_games_ppo_cfg_nut_thread.yaml",
 )
 _register(
-    "Isaac-Forge-NutThread-KukaPinch-v0",
-    "ForgeKukaPinchNutThreadCfg",
-    "rl_games_ppo_cfg_nut_thread.yaml",
-)
-_register(
     "Isaac-Forge-NutThread-KukaPinchThread-v0",
     "ForgeKukaPinchThreadCfg",
     "rl_games_ppo_cfg_nut_thread.yaml",

@@ -33,26 +33,35 @@ from simtoolreal_lab.deployment.mujoco_nut_screw.mujoco_sim import (
     MujocoNutScrewSimConfig,
     nut_screw_object_scales,
 )
+from simtoolreal_lab.deployment.mujoco_nut_screw.forge_replay import MujocoForgeReplay
 from simtoolreal_lab.deployment.mujoco_nut_screw.policy_player import RlPlayer
+from simtoolreal_lab.deployment.mujoco_nut_screw.replay_profiles import (
+    DEFAULT_REPLAY_CONFIG_PATH,
+    load_replay_profiles,
+    select_replay_profile,
+)
+from simtoolreal_lab.deployment.mujoco.policy_player import resolve_agent_config_path
 
 
 @dataclass
 class MujocoNutScrewEnvArgs:
-    config_path: Path = DEFAULT_POLICY_DIR / "config.yaml"
+    config_path: Path | None = None
     checkpoint_path: Path = DEFAULT_POLICY_DIR / "model.pth"
+    replay_config_path: Path = DEFAULT_REPLAY_CONFIG_PATH
+    replay_profile: str = "auto"
     scene_xml_path: Path = NUT_SCREW_SCENE_PATH
     asset_root: Path = NUTSCREW_ASSET_DIR
-    family: str = "M12"
-    screw: str = "M12X30"
-    nut: str = "M12_nut"
-    hand_mode: HandMode = "full"
+    family: str | None = None
+    screw: str | None = None
+    nut: str | None = None
+    hand_mode: HandMode | None = None
     enable_viewer: bool = True
     max_steps: int | None = None
-    sim_hz: float = 600.0
-    control_hz: float = 60.0
+    sim_hz: float | None = None
+    control_hz: float | None = None
     reset_interval_steps: int | None = 1000
-    hand_drift_reset_distance: float | None = 0.45
-    hand_min_z: float | None = 0.50
+    hand_drift_reset_distance: float | None = None
+    hand_min_z: float | None = None
     randomize_goal: bool = False
     target_volume_mins: tuple[float, float, float] = DEFAULT_TARGET_VOLUME_MINS
     target_volume_maxs: tuple[float, float, float] = DEFAULT_TARGET_VOLUME_MAXS
@@ -90,62 +99,129 @@ def _trained_reset_joint_pos(config_path: Path, hand_mode: HandMode) -> np.ndarr
 def main() -> None:
     _normalize_cli_flag_aliases()
     args = tyro.cli(MujocoNutScrewEnvArgs)
-    family = args.family.upper()
-    nut_name = _default_name_if_blank(args.nut, f"{family}_nut")
-
-    if not args.config_path.exists():
-        raise FileNotFoundError(f"Config not found: {args.config_path}")
     if not args.checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {args.checkpoint_path}")
 
+    profiles = load_replay_profiles(args.replay_config_path)
+    profile_name, profile, checkpoint_dimensions = select_replay_profile(
+        profiles,
+        args.replay_profile,
+        args.checkpoint_path,
+    )
+    config_path = resolve_agent_config_path(args.checkpoint_path, args.config_path)
+    adapter_name = str(profile["adapter"])
+    family = (args.family or profile["family"]).upper()
+    screw_name = _default_name_if_blank(args.screw or "", str(profile["screw"]))
+    nut_name = _default_name_if_blank(args.nut or "", str(profile["nut"]))
+    sim_hz = float(args.sim_hz or profile["sim_hz"])
+    control_hz = float(args.control_hz or profile["control_hz"])
+    hand_drift_reset_distance = (
+        args.hand_drift_reset_distance
+        if args.hand_drift_reset_distance is not None
+        else profile.get("hand_drift_reset_distance")
+    )
+    hand_min_z = args.hand_min_z if args.hand_min_z is not None else profile.get("hand_min_z")
+    hand_mode = args.hand_mode or profile.get("hand_mode")
+    scene_cfg = profile.get("scene", {})
+    screwing_kinematic_constraint = bool(
+        scene_cfg.get("screwing_kinematic_constraint", True)
+    )
+    thread_constraint = "kinematic" if screwing_kinematic_constraint else "physical"
+    print(
+        f"[MuJoCo] Replay profile={profile_name} adapter={adapter_name} "
+        f"checkpoint_obs/actions={checkpoint_dimensions} "
+        f"thread_constraint={thread_constraint}",
+        flush=True,
+    )
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    num_observations, num_actions = hand_mode_policy_dims(args.hand_mode)
     sim = MujocoNutScrewSim(
         MujocoNutScrewSimConfig(
             enable_viewer=args.enable_viewer,
-            sim_dt=1.0 / args.sim_hz,
+            sim_dt=1.0 / sim_hz,
             scene_xml_path=args.scene_xml_path,
             family=family,
-            screw_name=args.screw,
+            screw_name=screw_name,
             nut_name=nut_name,
             asset_root=args.asset_root,
+            screwing_kinematic_constraint=screwing_kinematic_constraint,
+            screwing_thread_length=float(scene_cfg["screwing_thread_length"])
+            if "screwing_thread_length" in scene_cfg
+            else None,
+            screwing_thread_angular_damping=float(
+                scene_cfg.get("screwing_thread_angular_damping", 12.0)
+            ),
+            screwing_thread_static_angular_velocity=float(
+                scene_cfg.get("screwing_thread_static_angular_velocity", 0.04)
+            ),
+            screwing_thread_delta_deadband=float(
+                scene_cfg.get("screwing_thread_delta_deadband", 1.0e-4)
+            ),
+            robot_base_pos=(
+                np.asarray(scene_cfg["robot_base_pos"], dtype=float)
+                if "robot_base_pos" in scene_cfg
+                else None
+            ),
         )
     )
+    num_observations, num_actions = checkpoint_dimensions
     policy = RlPlayer(
         num_observations=num_observations,
         num_actions=num_actions,
-        config_path=args.config_path,
+        config_path=config_path,
         checkpoint_path=args.checkpoint_path,
         device=device,
+        rl_games_backend=str(profile["rl_games_backend"]),
     )
-    obs_list = _policy_obs_list(policy)
-    if obs_list != DEFAULT_OBS_LIST:
-        print(f"[MuJoCo] Using policy obs list from config: {obs_list}", flush=True)
     object_scales = nut_screw_object_scales(args.asset_root, family, nut_name)
-    reset_joint_pos = _trained_reset_joint_pos(args.config_path, args.hand_mode)
-    env = MujocoEnvNoRos(
-        sim=sim,
-        object_scales=object_scales,
-        hand_moving_average=0.1,
-        arm_moving_average=0.1,
-        hand_dof_speed_scale=1.5,
-        control_dt=1.0 / args.control_hz,
-        device=device,
-        obs_list=obs_list,
-        visualize_keypoints=args.visualize_keypoints,
-        visualize_grasp_bounding_box=args.visualize_grasp_bounding_box,
-        randomize_goal=args.randomize_goal,
-        target_volume_mins=args.target_volume_mins,
-        target_volume_maxs=args.target_volume_maxs,
-        randomize_goal_rotation=args.randomize_goal_rotation,
-        # Nut-screw replay keeps the nut constrained on the bolt. Do not use the
-        # generic object lift/drop reset semantics here.
-        reset_when_dropped=False,
-        drop_reset_height=None,
-        seed=args.seed,
-        hand_mode=args.hand_mode,
-        reset_joint_pos=reset_joint_pos,
-    )
+    if adapter_name == "forge_ee":
+        env = MujocoForgeReplay(
+            sim=sim,
+            profile=profile,
+            control_dt=1.0 / control_hz,
+            device=device,
+            object_scales=object_scales,
+            visualize_keypoints=args.visualize_keypoints,
+            visualize_grasp_bounding_box=args.visualize_grasp_bounding_box,
+        )
+    elif adapter_name == "joint_targets":
+        if hand_mode is None:
+            raise ValueError(f"Replay profile '{profile_name}' must define hand_mode.")
+        expected_dimensions = hand_mode_policy_dims(hand_mode)
+        if expected_dimensions != checkpoint_dimensions:
+            raise ValueError(
+                f"Hand mode '{hand_mode}' produces {expected_dimensions}, "
+                f"but checkpoint contains {checkpoint_dimensions}."
+            )
+        obs_list = _policy_obs_list(policy)
+        if obs_list != DEFAULT_OBS_LIST:
+            print(f"[MuJoCo] Using policy obs list from config: {obs_list}", flush=True)
+        reset_joint_pos = _trained_reset_joint_pos(config_path, hand_mode)
+        env = MujocoEnvNoRos(
+            sim=sim,
+            object_scales=object_scales,
+            hand_moving_average=0.1,
+            arm_moving_average=0.1,
+            hand_dof_speed_scale=1.5,
+            control_dt=1.0 / control_hz,
+            device=device,
+            obs_list=obs_list,
+            visualize_keypoints=args.visualize_keypoints,
+            visualize_grasp_bounding_box=args.visualize_grasp_bounding_box,
+            randomize_goal=args.randomize_goal,
+            target_volume_mins=args.target_volume_mins,
+            target_volume_maxs=args.target_volume_maxs,
+            randomize_goal_rotation=args.randomize_goal_rotation,
+            # Nut-screw replay keeps the nut constrained on the bolt. Do not use the
+            # generic object lift/drop reset semantics here.
+            reset_when_dropped=False,
+            drop_reset_height=None,
+            seed=args.seed,
+            hand_mode=hand_mode,
+            reset_joint_pos=reset_joint_pos,
+        )
+    else:
+        raise ValueError(f"Unsupported replay adapter: {adapter_name}")
     env.reset()
     policy.reset()
 
@@ -179,8 +255,8 @@ def main() -> None:
                     reset_reason = f"periodic reset at step {step}"
             if reset_reason is None:
                 should_reset, drift_reason = env.should_reset_after_hand_drift(
-                    args.hand_drift_reset_distance,
-                    args.hand_min_z,
+                    hand_drift_reset_distance,
+                    hand_min_z,
                 )
                 if should_reset:
                     reset_reason = drift_reason
@@ -196,7 +272,7 @@ def main() -> None:
                 time.sleep(sleep_dt)
             else:
                 print(
-                    f"Control loop too slow: target={args.control_hz:.1f}Hz actual={1.0 / elapsed:.1f}Hz"
+                    f"Control loop too slow: target={control_hz:.1f}Hz actual={1.0 / elapsed:.1f}Hz"
                 )
             step += 1
     finally:

@@ -58,6 +58,9 @@ class MujocoNutScrewSimConfig:
     object_start_quat_wxyz: np.ndarray = field(default_factory=lambda: np.array([1.0, 0.0, 0.0, 0.0]))
     goal_object_start_pos: np.ndarray | None = None
     goal_object_start_quat_wxyz: np.ndarray = field(default_factory=lambda: np.array([1.0, 0.0, 0.0, 0.0]))
+    robot_base_pos: np.ndarray | None = None
+    table_pos: np.ndarray | None = None
+    fixed_screw_pos: np.ndarray | None = None
     show_robot_collision_overlay: bool = True
     screwing_kinematic_constraint: bool = True
     screwing_thread_length: float | None = None
@@ -153,7 +156,21 @@ class MujocoNutScrewSim:
         scene_xml_path = self.config.scene_xml_path.expanduser().resolve()
         if not scene_xml_path.exists():
             raise FileNotFoundError(f"MuJoCo scene XML not found: {scene_xml_path}")
-        self.mj_model = self.mujoco.MjModel.from_xml_path(str(scene_xml_path))
+        spec = self.mujoco.MjSpec.from_file(str(scene_xml_path))
+        spec.mesh("simtoolreal_fixed_screw_mesh").file = str(
+            _asset_path(self.config.asset_root, self.config.family, self.config.screw_name)
+        )
+        spec.mesh("simtoolreal_nut_mesh").file = str(
+            _asset_path(self.config.asset_root, self.config.family, self.config.nut_name)
+        )
+        self._scale_collision_proxies(spec)
+        if self.config.robot_base_pos is not None:
+            spec.body("base").pos = np.asarray(self.config.robot_base_pos, dtype=float)
+        if self.config.table_pos is not None:
+            spec.body("table").pos = np.asarray(self.config.table_pos, dtype=float)
+        if self.config.fixed_screw_pos is not None:
+            spec.body("fixed_screw").pos = np.asarray(self.config.fixed_screw_pos, dtype=float)
+        self.mj_model = spec.compile()
         self.mj_data = self.mujoco.MjData(self.mj_model)
         self.mj_model.opt.timestep = self.config.sim_dt
         if self.config.enable_viewer:
@@ -164,6 +181,37 @@ class MujocoNutScrewSim:
         self._validate()
         self._set_scene_initial_state()
         print(f"[MuJoCo] Loaded static nut-screw scene: {scene_xml_path}")
+
+    def _scale_collision_proxies(self, spec) -> None:
+        base_screw_mins, base_screw_maxs = _obj_bounds(
+            _asset_path(self.config.asset_root, DEFAULT_FAMILY, DEFAULT_SCREW_NAME)
+        )
+        screw_mins, screw_maxs = _obj_bounds(
+            _asset_path(self.config.asset_root, self.config.family, self.config.screw_name)
+        )
+        base_nut_mins, base_nut_maxs = _obj_bounds(
+            _asset_path(self.config.asset_root, DEFAULT_FAMILY, DEFAULT_NUT_NAME)
+        )
+        nut_mins, nut_maxs = _obj_bounds(
+            _asset_path(self.config.asset_root, self.config.family, self.config.nut_name)
+        )
+        screw_scale = (screw_maxs - screw_mins) / np.maximum(
+            base_screw_maxs - base_screw_mins, 1.0e-9
+        )
+        nut_scale = (nut_maxs - nut_mins) / np.maximum(base_nut_maxs - base_nut_mins, 1.0e-9)
+
+        for geom in spec.geoms:
+            if geom.name.startswith("object_nut_collision_proxy_"):
+                geom.pos = np.asarray(geom.pos) * nut_scale
+                geom.size = np.asarray(geom.size) * nut_scale
+            elif geom.name == "fixed_screw_shaft_collision":
+                geom.pos[2] *= screw_scale[2]
+                geom.size[0] *= float(np.mean(screw_scale[:2]))
+                geom.size[1] *= screw_scale[2]
+            elif geom.name == "fixed_screw_head_collision":
+                geom.pos[2] *= screw_scale[2]
+                geom.size[0] *= float(np.mean(screw_scale[:2]))
+                geom.size[1] *= screw_scale[2]
 
     def _validate(self) -> None:
         missing = [name for name in JOINT_NAMES if name not in self.joint_names]
@@ -299,6 +347,51 @@ class MujocoNutScrewSim:
             else goal_object_quat_wxyz,
         )
         self._apply_screwing_kinematic_constraint(integrate_thread_angle=False)
+
+    def align_task_to_reset_grasp(
+        self,
+        reset_joint_pos: np.ndarray,
+        thumb_body: str,
+        index_body: str,
+        nut_center_below_fixed_tip: float,
+        table_top_below_fixed_tip: float,
+        table_center_x_offset: float,
+    ) -> np.ndarray:
+        """Place the screw, nut, and table around the reset thumb/index midpoint."""
+        self.set_robot_joint_positions(reset_joint_pos)
+        thumb_pos, _ = self.get_body_pose(thumb_body)
+        index_pos, _ = self.get_body_pose(index_body)
+        fixed_tip_pos = 0.5 * (thumb_pos + index_pos)
+
+        _, screw_maxs = _obj_bounds(
+            _asset_path(self.config.asset_root, self.config.family, self.config.screw_name)
+        )
+        fixed_screw_pos = fixed_tip_pos.copy()
+        fixed_screw_pos[2] -= float(screw_maxs[2])
+        self.mj_model.body_pos[self.mj_model.body("fixed_screw").id] = fixed_screw_pos
+        self.config.fixed_screw_pos = fixed_screw_pos.copy()
+
+        table_pos = fixed_tip_pos.copy()
+        table_pos[0] += table_center_x_offset
+        table_pos[2] -= table_top_below_fixed_tip + 0.15
+        self.mj_model.body_pos[self.mj_model.body("table").id] = table_pos
+        self.config.table_pos = table_pos.copy()
+
+        object_pos = fixed_tip_pos.copy()
+        object_pos[2] -= nut_center_below_fixed_tip
+        self.config.object_start_pos = object_pos.copy()
+        self.config.goal_object_start_pos = object_pos.copy()
+        self.set_object_pose(object_pos, self.config.object_start_quat_wxyz)
+        self.set_goal_object_pose(object_pos, self.config.goal_object_start_quat_wxyz)
+        self._apply_screwing_kinematic_constraint(integrate_thread_angle=False)
+        self.mujoco.mj_forward(self.mj_model, self.mj_data)
+        print(
+            "[MuJoCo] Aligned task to reset grasp: "
+            f"fixed_tip={np.round(fixed_tip_pos, 4).tolist()} "
+            f"nut={np.round(object_pos, 4).tolist()}",
+            flush=True,
+        )
+        return fixed_tip_pos
 
     def set_robot_joint_positions(self, q: np.ndarray) -> None:
         if q.shape != (N_JOINTS,):
